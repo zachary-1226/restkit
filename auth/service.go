@@ -1,0 +1,139 @@
+package auth
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/golang-jwt/jwt"
+	"restkit/apperrors"
+)
+
+type UserDao interface {
+	Create(ctx context.Context, u SigupInfo) (userID int, err error)
+	GetByPhone(ctx context.Context, phone string) (userID int, err error)
+	GetByEmail(ctx context.Context, email string) (userID int, err error)
+	GetByUsername(ctx context.Context, username string) (userID int, err error)
+	UpsertByEmail(ctx context.Context, oauthInfo OAuthUserInfo) (userID int, err error)
+}
+
+type TokenSvc interface {
+	NewAccessTokenClaims(subject string) jwt.Claims
+	NewRefreshTokenClaims(subject string) jwt.Claims
+	VerifyToken(token string) (*jwt.Token, error)
+	ValidateAccessTokenClaims(claims jwt.Claims) (subject string, err error)
+	ValiateRefreshTokenClaims(claims jwt.Claims) (subject string, err error)
+}
+
+type Service struct {
+	config   Config
+	userDao  UserDao
+	tokenSvc TokenSvc
+}
+
+func NewService(config Config, userDao UserDao) *Service {
+	tokenSvc := NewStdClaimsSvc(
+		config.accessTokenValidity(),
+		config.refreshTokenValidity(),
+		config.SecretKey,
+	)
+	return &Service{
+		config:   config,
+		userDao:  userDao,
+		tokenSvc: tokenSvc,
+	}
+}
+
+func (s *Service) UpsertUser(ctx context.Context, u SigupInfo) (*Token, error) {
+	var (
+		userID int
+		err    error
+	)
+	switch {
+	case u.Email != "":
+		userID, err = s.userDao.GetByEmail(ctx, u.Email)
+	case u.Phone != "":
+		userID, err = s.userDao.GetByPhone(ctx, u.Phone)
+	default:
+		return nil, apperrors.NewInvalidParamsError("target", fmt.Errorf("phone or email is required"))
+	}
+	if err != nil {
+		if _, ok := err.(apperrors.NotFoundError); ok {
+			userID, err = s.userDao.Create(ctx, u)
+			if err != nil {
+				return nil, apperrors.NewServerError(fmt.Errorf("error creating user: %v", err))
+			}
+		} else {
+			return nil, apperrors.NewServerError(fmt.Errorf("error getting user: %v", err))
+		}
+	}
+
+	return s.generateToken(fmt.Sprintf("%d", userID))
+}
+
+func (s *Service) UpsertOAuthUser(ctx context.Context, oauthInfo OAuthUserInfo) (*Token, error) {
+	userID, err := s.userDao.UpsertByEmail(ctx, oauthInfo)
+	if err != nil {
+		return nil, apperrors.NewServerError(fmt.Errorf("error upserting oauth user: %v", err))
+	}
+
+	return s.generateToken(fmt.Sprintf("%d", userID))
+}
+
+func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Token, error) {
+	token, err := s.tokenSvc.VerifyToken(refreshToken)
+	if err != nil {
+		return nil, apperrors.NewInvalidParamsError("token", err)
+	}
+
+	subject, err := s.tokenSvc.ValiateRefreshTokenClaims(token.Claims)
+	if err != nil {
+		return nil, apperrors.NewInvalidParamsError("token", err)
+	}
+
+	return s.generateToken(subject)
+}
+
+// CheckUsernameAvailable returns true if the username is available for the given user (not taken, or taken only by excludeUserID).
+func (s *Service) CheckUsernameAvailable(ctx context.Context, username string, excludeUserID int) (bool, error) {
+	if username == "" {
+		return false, nil
+	}
+	userID, err := s.userDao.GetByUsername(ctx, username)
+	if err != nil {
+		if _, ok := err.(apperrors.NotFoundError); ok {
+			return true, nil
+		}
+		return false, err
+	}
+	return userID == excludeUserID, nil
+}
+
+func (s *Service) generateToken(subject string) (*Token, error) {
+	accessClaims := s.tokenSvc.NewAccessTokenClaims(subject)
+	accessToken, err := generateJWTToken(accessClaims, s.config.SecretKey)
+	if err != nil {
+		return nil, fmt.Errorf("unable to generate access token: %v", err)
+	}
+
+	refreshClaims := s.tokenSvc.NewRefreshTokenClaims(subject)
+	refreshToken, err := generateJWTToken(refreshClaims, s.config.SecretKey)
+	if err != nil {
+		return nil, fmt.Errorf("unable to generate refresh token: %v", err)
+	}
+
+	return &Token{
+		AccessToken:      accessToken,
+		RefreshToken:     refreshToken,
+		ExpiresIn:        int64(s.config.accessTokenValidity().Seconds()),
+		RefreshExpiresIn: int64(s.config.refreshTokenValidity().Seconds()),
+	}, nil
+}
+
+func generateJWTToken(claims jwt.Claims, secretKey string) (string, error) {
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenStr, err := token.SignedString([]byte(secretKey))
+	if err != nil {
+		return "", fmt.Errorf("unable to generate jwt token: %v", err)
+	}
+	return tokenStr, nil
+}
